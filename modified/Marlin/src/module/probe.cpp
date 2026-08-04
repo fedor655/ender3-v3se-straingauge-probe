@@ -961,28 +961,9 @@ float Probe::run_z_probe(const bool sanity_check/*=true*/) {
 
   // === Strain-gauge probe (CR Touch removed): tap at current XY via HX711 load cell, return contact Z ===
   {
-    // Only VALID taps (hit=1) count — a miss (hit=0) used to pollute the median with its floor-Z.
-    // Fast-approach to ~3.5mm above bed first (Z is homed, bed ≈ 0) — kills the guaranteed-miss first tap.
-    if (current_position.z > 3.5f) do_blocking_move_to_z(3.5f, 8.0f);
-    float valid[3]; int nv = 0;
-    for (int attempt = 0; attempt < 5 && nv < 3; attempt++) {
-      bool hit = false;
-      const float zs = sgProbeZ(6.0f, &hit);               // returns TRUE surface (onset-corrected)
-      if (hit) valid[nv++] = zs;
-      do_blocking_move_to_z(current_position.z + 2.0f, 6.0f); // small lift between taps
-    }
-    float r = NAN;                                          // no contact at all -> G29 aborts safely
-    if (nv >= 3) {
-      if (valid[0] > valid[1]) { const float t = valid[0]; valid[0] = valid[1]; valid[1] = t; }
-      if (valid[1] > valid[2]) { const float t = valid[1]; valid[1] = valid[2]; valid[2] = t; }
-      if (valid[0] > valid[1]) { const float t = valid[0]; valid[0] = valid[1]; valid[1] = t; }
-      r = valid[1];
-    }
-    else if (nv == 2) r = (valid[0] + valid[1]) * 0.5f;
-    else if (nv == 1) r = valid[0];
-    PRINTF("\n***SG MESH PT z=%s validTaps=%d***\n", getStr(r), nv);
-    do_blocking_move_to_z(current_position.z + 3.0f, 6.0f); // lift before travel to next point
-    return r;
+    const float z = sgProbeZ(6.0f);                      // depth-capped: a miss = small over-travel, not a crash
+    do_blocking_move_to_z(current_position.z + 4.0f, 6.0f); // lift before travelling to the next point
+    return z;
   }
 
   auto try_to_probe = [&](PGM_P const plbl, const_float_t z_probe_low_point, const feedRate_t fr_mm_s, const bool scheck, const float clearance) -> bool {

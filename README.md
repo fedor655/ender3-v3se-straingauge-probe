@@ -31,7 +31,6 @@ Base: [navaismo/Ender-3V3-SE](https://github.com/navaismo/Ender-3V3-SE), branch 
 - ✅ **Filament change / purge / print start** work without a probe.
 - ✅ **A hardcoded "golden" bed mesh** — the last mesh made by the (now dead) CR Touch is compiled into the firmware and can be restored at any time with `G212 G`. This is the recommended way to print.
 - ✅ **Bed mesh probing with the nozzle** (`G29`) — works, but see known problems.
-- ✅ Power-loss recovery writes to SD disabled (no constant SD wear/stutter during prints).
 - ✅ Screen brightness is validated on load, so a corrupt EEPROM value can't leave you with a black screen.
 
 ## What does NOT work well
@@ -43,10 +42,10 @@ See [Known problems](#known-problems--honest-assessment). Short version: **the a
 ## Install
 
 1. Get a microSD card, **FAT32**, 4096-byte allocation unit.
-2. From the [Release](../../releases), download `E3V3SE_F401_prod_v5.bin` (**recommended — see version table below**).
+2. From the [Release](../../releases), download `E3V3SE_F401_straingauge.bin`.
 3. Put it inside a folder named exactly `STM32F4_UPDATE` in the SD card root:
    ```
-   SD:/STM32F4_UPDATE/E3V3SE_F401_prod_v5.bin
+   SD:/STM32F4_UPDATE/E3V3SE_F401_straingauge.bin
    ```
 4. Power off the printer, insert the SD into the **mainboard** slot (not the screen slot), power on. Wait ~15 s.
 5. Connect over USB at **150000 baud** (not 115200) for the debug/G-code commands below.
@@ -65,21 +64,6 @@ Then set your Z-offset for the first layer as usual (babystep while printing, th
 
 ---
 
-## Version table
-
-All binaries are in the [Release](../../releases). They differ only in probing behaviour.
-
-| Version | State | Notes |
-|---|---|---|
-| **v5** | ✅ **Recommended** | Most stable. Prints. Golden mesh works. Auto-mesh is mediocre but does not crash the head. |
-| v6b | ⚠️ OK | v5 + power-loss SD writes disabled + median-of-3 taps per mesh point + larger travel clearance. |
-| v7 | ❌ Experimental, **do not use blindly** | Adds Klipper-style "onset" contact detection. It shifted the coordinate frame in my test and **scratched the bed**. The idea is right, the implementation needs work. |
-| v1–v4 | Historic | Development steps, kept for reference. |
-
-> **The source in this repo is the v7 state** (the latest experiment), *not* v5. If you want to reproduce the recommended binary, flash the released `v5.bin`. The v5↔v7 differences are described in `patches/` comments and the version table above. This is called out explicitly so nobody is surprised.
-
----
-
 ## Building from source
 
 ```bash
@@ -89,6 +73,10 @@ git apply /path/to/patches/strain-gauge-probe.patch
 pio run -e STM32F401RE_creality
 # output: .pio/build/STM32F401RE_creality/firmware.bin
 ```
+
+This source is the firmware in the Release and compiles clean. Flash the released `.bin` if you want the exact build that was tested on hardware.
+
+There is **one version**, deliberately kept minimal — a small, readable patch (8 files, ~280 lines) rather than a fork you cannot audit.
 
 **Windows gotcha:** build from a **short path** like `C:\e3se`. Marlin's deep relative includes blow past the 260-char `MAX_PATH` limit and you get a confusing `Marduino.h: No such file or directory` error even though the file exists.
 
@@ -119,10 +107,9 @@ Typical numbers on my machine: **noise ±170 counts, contact ≈ 250,000 counts*
 | File | Change |
 |---|---|
 | `feature/bltouch.cpp` | `deploy_proc()` / `stow_proc()` return success immediately. Without this, the missing probe triggers `while(1){ idle(); CR_Touch_error_func(); }` — an infinite loop that hard-locks the printer. |
-| `Configuration.h` | `NOZZLE_TO_PROBE_OFFSET {0,0,0}` (the nozzle *is* the probe), `GRID_MAX_POINTS_X 4`, larger `Z_CLEARANCE_BETWEEN_PROBES`. |
+| `Configuration.h` | `NOZZLE_TO_PROBE_OFFSET {0,0,0}` (the nozzle *is* the probe), `GRID_MAX_POINTS_X 4` to match the compiled-in golden mesh. |
 | `module/AutoOffset.cpp` | `sgProbeZ()`, `loadGoldenMesh()` (+ `G212 G` command). |
 | `module/settings.cpp` | Clamp screen brightness on EEPROM load (prevents permanently black screen). |
-| `feature/powerloss.cpp` | `PrintJobRecovery::save()` returns immediately — no SD writes during printing. |
 | `lcd/dwin/e3v2/dwin.cpp` | Skip the forced first-run calibration wizard (it drives the nozzle into the bed unsafely). |
 
 ### Useful G-code
@@ -148,11 +135,11 @@ In practice: with a 4×4 grid most points are fine and 1–3 points are off by u
 
 **Workaround: use the golden mesh (`G212 G`) instead of `G29`.** A mesh made by a real probe, compiled in, is far better than a bad mesh made by this one.
 
-**2. Z=0 sits slightly below the true bed surface.** The trigger fires only after the nozzle has already pressed *into* the bed a little. You compensate with Z-offset, but it means "Z=0" is not the physical surface. v7 tried to fix this properly (see below) and made things worse in its current state.
+**2. Z=0 sits slightly below the true bed surface.** The trigger fires only after the nozzle has already pressed *into* the bed a little. You compensate with Z-offset, but it means "Z=0" is not the physical surface. Fixing this properly needs force-curve analysis — see the porting notes below.
 
 **3. Print quality is average.** Banding, mild under-extrusion, elephant's foot, some stringing. Most of this is normal slicer/PID/pressure-advance tuning that I have not done — it is not necessarily the probe's fault.
 
-**4. The screen can appear black after flashing.** This is a corrupt brightness value in EEPROM, not dead hardware. Fixed in v5+ by clamping the value on load; on older builds use `M256 B100` over USB. There is a Python helper in `tools/brightness.py`.
+**4. The screen can appear black after flashing.** This is a corrupt brightness value in EEPROM, not dead hardware. This firmware clamps the value on load, so it should not happen; if it ever does, use `M256 B100` over USB or the helper in `tools/brightness.py`.
 
 **5. Mesh grid is fixed at 4×4** to match my golden mesh. Changing it means re-hardcoding the golden mesh array.
 
@@ -165,7 +152,7 @@ In practice: with a 4×4 grid most points are fine and 1–3 points are off by u
 So if you want to improve this firmware, the algorithms to copy are known and proven:
 
 1. **Continuous tare / drift filter** — Klipper continuously re-zeroes the load cell during the probing move, rejecting slow drift (thermal, cable tension). This is *the single biggest quality difference*, and it is why Klipper's mesh is clean and this one is not. See `drift_filter_cutoff_frequency` in Klipper's `load_cell_probe`.
-2. **Onset detection (back-tracking the force curve)** — instead of "trigger when force exceeds X", record the (height, force) curve and, after triggering, walk *back* to the point where force first started rising. That point is the true surface, so press-in bias cancels out and is computed per-tap from data rather than being a magic constant. I attempted this in v7 (`sgProbeZ()` has a ring buffer and back-tracking) but got the coordinate frame wrong — **the idea is correct, the integration needs fixing**.
+2. **Onset detection (back-tracking the force curve)** — instead of "trigger when force exceeds X", record the (height, force) curve and, after triggering, walk *back* to the point where force first started rising. That point is the true surface, so press-in bias cancels out and is computed per-tap from data rather than being a magic constant. I prototyped this and got the coordinate frame wrong (the nozzle scratched the bed), so it is **deliberately not in this release** — the idea is correct, the integration needs care. Do it on a machine you can babysit.
 3. **Reject bad taps by curve shape** — if the force curve is not monotonic after onset, discard the tap and retry, instead of averaging garbage in.
 4. **A real force calibration** (`counts_per_gram`) so the trigger threshold is in grams rather than raw ADC counts, which makes it comparable across positions.
 

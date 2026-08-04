@@ -241,27 +241,15 @@ static long sg_median(HX711 &hx, int n) {
 float sgProbeZ(float maxDropMm, bool* outHit) {
   HX711 hx; hx.init(HX711_SCK_PIN, HX711_SDO_PIN);
   FOR_LOOP_TIMES(i, 0, 12, hx.getVal(0));          // discard warm-up transients
-  // baseline (median of 9) + noise band (max deviation among those samples)
-  long bs[9]; FOR_LOOP_TIMES(i, 0, 9, bs[i] = hx.getVal(0));
-  FOR_LOOP_TIMES(i, 0, 9, FOR_LOOP_TIMES(j, i + 1, 9, { if (bs[j] < bs[i]) { long t = bs[i]; bs[i] = bs[j]; bs[j] = t; } }));
-  const long base = bs[4];
-  long noise = 0; FOR_LOOP_TIMES(i, 0, 9, { const long d = labs(bs[i] - base); if (d > noise) noise = d; });
-  const long TH = 5000;                            // trigger threshold (unchanged, proven)
-  long onsetTH = noise * 4;                        // "force started rising" threshold (Klipper-style onset)
-  if (onsetTH < 1200) onsetTH = 1200;
-  if (onsetTH > TH / 2) onsetTH = TH / 2;
+  long base = sg_median(hx, 9);                    // clean baseline while stationary
+  const long TH = 5000;                            // contact threshold (noise ~200 counts, contact ~250000)
   const float step = 0.3f;
   float st[] = STEPS_PRE_UNIT;
   int runStep = (int)(step * st[2]); if (runStep < 1) runStep = 1;
-  const int delayUs = 260;                         // ~1.9k steps/s — proven to move Z reliably without stall
+  const int delayUs = 260;                         // ~1.9k steps/s - moves Z reliably without stalling
   AXIS_Z_ENABLE();
   int dir = AXIS_Z_DIR_GET();
   AXIS_Z_DIR_SET(Z_DIR_DIV);                       // downward
-  const float z0 = current_position[2];
-  // ring buffer of recent (z, dev) samples for onset back-tracking
-  #define SGP_RB 32
-  static float zb[SGP_RB]; static long db[SGP_RB];
-  int bi = 0, filled = 0;
   float traveled = 0; bool hit = false; long maxdev = 0;
   while (traveled < maxDropMm) {
     FOR_LOOP_TIMES(i, 0, runStep, AXIS_Z_STEP_PLUS(delayUs));
@@ -269,30 +257,15 @@ float sgProbeZ(float maxDropMm, bool* outHit) {
     MARLIN_CORE_IDLE();
     long v = sg_median(hx, 3);                      // stationary read (median of 3)
     long dev = labs(base - v);
-    zb[bi] = z0 - traveled; db[bi] = dev;
-    bi = (bi + 1) % SGP_RB; if (filled < SGP_RB) filled++;
     if (dev > maxdev) maxdev = dev;
-    if (dev > TH) { hit = true; break; }            // contact confirmed (either polarity)
+    if (dev > TH) { hit = true; break; }            // contact detected (either polarity)
   }
   AXIS_Z_DIR_SET(dir);
-  current_position[2] = z0 - traveled;             // physical (pressed-in) position
+  current_position[2] -= traveled;                 // sync Marlin coord to the direct-stepped descent
   sync_plan_position();
-  // Onset back-track: walk back from trigger to where force FIRST rose above onsetTH.
-  // That z is the true surface (press-in bias removed, computed per-tap from data).
-  float surface = current_position[2];
-  if (hit && filled > 1) {
-    int idx = (bi - 1 + SGP_RB) % SGP_RB;          // trigger sample
-    float zAbove = zb[idx];
-    for (int k = 1; k < filled; k++) {
-      const int p = (bi - 1 - k + SGP_RB) % SGP_RB;
-      if (db[p] < onsetTH) { surface = (zb[p] + zAbove) * 0.5f; break; }  // midpoint: last-quiet .. first-rising
-      zAbove = zb[p];
-    }
-  }
   if (outHit) *outHit = hit;
-  PRINTF("\n***SGPROBE hit=%d base=%d noise=%d maxdev=%d pressed=%s surface=%s down=%s***\n",
-         (int)hit, (int)base, (int)noise, (int)maxdev, getStr(current_position[2]), getStr(surface), getStr(traveled));
-  return surface;                                   // callers get the TRUE surface z
+  PRINTF("\n***SGPROBE hit=%d base=%d maxdev=%d z=%s down=%s***\n", (int)hit, (int)base, (int)maxdev, getStr(current_position[2]), getStr(traveled));
+  return current_position[2];
 }
 
 // --- Golden mesh: the user's last CR-Touch bed map (4x4). Immutable, always recoverable via `G212 G`. ---
@@ -535,18 +508,9 @@ bool clearByBed(xyz_float_t startPos, xyz_float_t endPos, float minTemp, float m
   Popup_Window_Height(Nozz_Clear);  //刷新对高页面显示_擦喷嘴中
   In_out_feedtock_level(LEVEL_DISTANCE,FEEDING_DEF_SPEED,false); //回抽50mm
   DO_BLOCKING_MOVE_TO_XY(startPos.x, startPos.y, 50);
-  // measure wipe heights with OUR strain-gauge probe (old probeTimes has wrong trigger polarity for this unit -> returned garbage 0.00)
-  bool wipeHitA = false, wipeHitB = false;
-  DO_BLOCKING_MOVE_TO_Z(3, 5);
-  float start_mm = sgProbeZ(8.0f, &wipeHitA);
-  DO_BLOCKING_MOVE_TO_Z(start_mm + 3, 5);
-  DO_BLOCKING_MOVE_TO_XY(endPos.x, endPos.y, 50);
-  float end_mm = sgProbeZ(8.0f, &wipeHitB);
-  DO_BLOCKING_MOVE_TO_Z(end_mm + 3, 5);
-  DO_BLOCKING_MOVE_TO_XY(startPos.x, startPos.y, 50);
-  if (!wipeHitA) start_mm = 0.2f;   // no contact -> assume bed at 0, stay a hair above
-  if (!wipeHitB) end_mm = 0.2f;
+  float start_mm = ProbeAcq::probeTimes(3, startPos, 0.03, -10, 0.2, MIN_HOLD, MAX_HOLD/2);
   PRINT_LOG("clear_nozzle_start_z:",start_mm);
+  float end_mm=    ProbeAcq::probeTimes(3, endPos, 0.03, -10, 0.2, MIN_HOLD, MAX_HOLD/2);
   PRINT_LOG("clear_nozzle_end_z:",end_mm);
   startPos.z=start_mm;endPos.z=end_mm;
   // PRINT_LOG("clear_nozzle_start_z:",start_mm,"clear_nozzle_start_z:",end_mm);
@@ -554,11 +518,11 @@ bool clearByBed(xyz_float_t startPos, xyz_float_t endPos, float minTemp, float m
   // SET_HOTEND_TEMP(maxTemp, 0);
   // WAIT_HOTEND_TEMP(60 * 5 * 1000, 5);//等待温度达到设定值
   // RUN_AND_WAIT_GCODE_STR("G1 F500 X%s Y%s z%s", true, getStr(startPos.x), getStr(startPos.y),getStr(startPos.z));
-  // DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y, endPos.z+0.05, 5); //往前移动3mm，防止上次有耗材。再次粘连
-  DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y-3, endPos.z+0.05, 5);
+  // DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y, endPos.z-0.1, 5); //往前移动3mm，防止上次有耗材。再次粘连
+  DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y-3, endPos.z-0.1, 5);
   endPos.x-=10;endPos.y-=10;
 
-  DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y, endPos.z+0.05, 5);//往回45°拉一点，撤掉余料
+  DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y, endPos.z-0.1, 5);//往回45°拉一点，撤掉余料
   RUN_AND_WAIT_GCODE_CMD("G28 Z", true);
   /*
   int unfitAvgVal = pa.readBase().y; 

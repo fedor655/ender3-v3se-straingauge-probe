@@ -156,11 +156,9 @@
       // === Strain-gauge Z home (CR Touch removed): descend at center via load cell, set contact = Z home ===
       {
         bool hit = false;
-        const float surface = sgProbeZ(250.0f, &hit);  // full-travel reach; returns TRUE surface (onset-corrected)
+        sgProbeZ(250.0f, &hit);        // full-travel reach: always reaches the bed; stops on contact
         if (hit) {
-          const float press = surface - current_position.z;  // press-in depth measured from THIS tap's force curve
-          set_axis_is_at_home(Z_AXIS);   // nozzle is at pressed position...
-          current_position.z = -press;   // ...which is 'press' BELOW the true surface -> surface = Z0
+          set_axis_is_at_home(Z_AXIS); // bed contact = Z home (Z=0)
           sync_plan_position();
           do_blocking_move_to_z(5.0f, 5.0f);  // retract to safe height
         }
