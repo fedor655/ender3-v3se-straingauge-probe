@@ -1,0 +1,397 @@
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -1157,13 +1157,13 @@
+ #if ENABLED(PLATFORM_OFFSET)  //需要平台偏移
+ 
+ #if ENABLED(K8_EXTRUDER)  //K8挤出机传功比
+-  #define NOZZLE_TO_PROBE_OFFSET { -31.88, -16.5, 0 }  //prime 2023.03,13 陈工提供
++  #define NOZZLE_TO_PROBE_OFFSET { 0, 0, 0 }  //prime 2023.03,13 陈工提供
+ #else  //精灵挤出机传功比
+-  #define NOZZLE_TO_PROBE_OFFSET { -24.25, -15, 0 }  //prime 2023.05.28 朱工提供
++  #define NOZZLE_TO_PROBE_OFFSET { 0, 0, 0 }  //prime 2023.05.28 朱工提供
+ #endif
+    
+ #else 
+- #define NOZZLE_TO_PROBE_OFFSET { -31.75, -14.69, 0}  //prime 2023.02.10 朱工提供
++ #define NOZZLE_TO_PROBE_OFFSET { 0, 0, 0 }  //prime 2023.02.10 朱工提供
+ #endif
+ 
+ // Most probes should stay away from the edges of the bed, but
+@@ -1234,7 +1234,7 @@
+  *     But: `M851 Z+1` with a CLEARANCE of 2  =>  2mm from bed to nozzle.
+  */
+ #define Z_CLEARANCE_DEPLOY_PROBE   10 // Z Clearance for Deploy/Stow
+-#define Z_CLEARANCE_BETWEEN_PROBES  3//5 // Z Clearance between probe points
++#define Z_CLEARANCE_BETWEEN_PROBES  5 // was 3: travel clearance between mesh points (nozzle was scraping during travel)
+ #define Z_CLEARANCE_MULTI_PROBE     3//5 // Z Clearance between multiple probes
+ //#define Z_AFTER_PROBING           5 // Z position after probing is done
+ 
+@@ -1590,7 +1590,7 @@
+ #if EITHER(AUTO_BED_LEVELING_LINEAR, AUTO_BED_LEVELING_BILINEAR)
+ 
+   // Set the number of grid points per dimension.
+-  #define GRID_MAX_POINTS_X 7
++  #define GRID_MAX_POINTS_X 4   // was 7 (navaismo); 4x4 to match stock CR-Touch saved mesh
+   #define GRID_MAX_POINTS_Y GRID_MAX_POINTS_X
+ 
+   // Probe along the Y axis, advancing X after each column
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -1362,9 +1362,9 @@
+    * an option on the LCD screen to continue the print from the last-known
+    * point in the file.
+    */
+-  #define POWER_LOSS_RECOVERY
++  #define POWER_LOSS_RECOVERY   // must stay defined (Creality UI/SD code references it unguarded) — but save() is neutered, see queue.cpp/powerloss.cpp
+   #if ENABLED(POWER_LOSS_RECOVERY)
+-    #define PLR_ENABLED_DEFAULT    true // Power Loss Recovery enabled by default. (Set with 'M413 Sn' & M500)
++    #define PLR_ENABLED_DEFAULT    false // OFF: no constant SD writes during print (re-enable via M413 S1 + M500 if ever needed)
+     //#define BACKUP_POWER_SUPPLY       // Backup power / UPS to move the steppers on power loss
+     #define POWER_LOSS_ZRAISE         5 // (mm) Z axis raise on resume (on power loss with UPS)
+     //#define POWER_LOSS_PIN         44 // Pin to detect power loss. Set to -1 to disable default pin on boards without module.
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -95,6 +95,7 @@
+ bool BLTouch::triggered() { return PROBE_TRIGGERED(); }
+ 
+ bool BLTouch::deploy_proc() {
++  return false; // strain-gauge build: no physical CR Touch -> deploy is a no-op success (prevents CRTouch_err hang)
+   // Do a DEPLOY
+   if (DEBUGGING(LEVELING)) DEBUG_ECHOLNPGM("BLTouch DEPLOY requested");
+ 
+@@ -136,6 +137,7 @@
+ }
+ 
+ bool BLTouch::stow_proc() {
++  return false; // strain-gauge build: no physical CR Touch -> stow is a no-op success (prevents CRTouch_err hang)
+   // Do a STOW
+   if (DEBUGGING(LEVELING)) DEBUG_ECHOLNPGM("BLTouch STOW requested");
+ 
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -152,6 +152,7 @@
+  * Save the current machine state to the power-loss recovery file
+  */
+ void PrintJobRecovery::save(const bool force/*=false*/, const float zraise/*=POWER_LOSS_ZRAISE*/, const bool raised/*=false*/) {
++  return; // NEUTERED (user request): never write recovery data to SD during print — zero SD wear/stutter
+ 
+   // We don't check IS_SD_PRINTING here so a save may occur during a pause
+ 
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -40,6 +40,7 @@
+ #endif
+ 
+ #include "../../module/probe.h"
++#include "../../module/AutoOffset.h"   // strain-gauge Z home: ProbeAcq::probeTimes(), MIN_HOLD/MAX_HOLD
+ 
+ #if ENABLED(BLTOUCH)
+   #include "../../feature/bltouch.h"
+@@ -152,7 +153,21 @@
+       TERN_(SENSORLESS_HOMING, safe_delay(500)); // Short delay needed to settle
+ 
+       do_blocking_move_to_xy(destination);
+-      homeaxis(Z_AXIS);
++      // === Strain-gauge Z home (CR Touch removed): descend at center via load cell, set contact = Z home ===
++      {
++        bool hit = false;
++        const float surface = sgProbeZ(250.0f, &hit);  // full-travel reach; returns TRUE surface (onset-corrected)
++        if (hit) {
++          const float press = surface - current_position.z;  // press-in depth measured from THIS tap's force curve
++          set_axis_is_at_home(Z_AXIS);   // nozzle is at pressed position...
++          current_position.z = -press;   // ...which is 'press' BELOW the true surface -> surface = Z0
++          sync_plan_position();
++          do_blocking_move_to_z(5.0f, 5.0f);  // retract to safe height
++        }
++        else {
++          SERIAL_ERROR_MSG("SG Z-home: no bed contact within range");
++        }
++      }
+     }
+     else {
+       LCD_MESSAGEPGM(MSG_ZPROBE_OUT);
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -78,8 +78,8 @@
+ #define CORP_WEBSITE WEBSITE_URL
+ #endif
+ 
+-#define CORP_WEBSITE_C "www.creality.cn "
+-#define CORP_WEBSITE_E "www.creality.com"
++#define CORP_WEBSITE_C "seminfedor6@gmail.com"
++#define CORP_WEBSITE_E "seminfedor6@gmail.com"
+ #define PAUSE_HEAT
+ #define CHECKFILAMENT true
+ 
+@@ -495,8 +495,8 @@
+ #endif
+   if (HMI_flag.boot_step != Boot_Step_Max)
+   {
+-    HMI_flag.Need_boot_flag = true; // Requires booting
+-    HMI_flag.boot_step = Set_language;
++    HMI_flag.Need_boot_flag = false; // SKIP forced first-run calibration (unsafe strain-gauge auto-mesh)
++    HMI_flag.boot_step = Boot_Step_Max;
+     HMI_flag.language = English;
+   }
+   else
+@@ -532,7 +532,7 @@
+   if (HMI_flag.Need_boot_flag || (HMI_flag.language < Chinese) || (HMI_flag.language >= Language_Max))
+   {
+     // Draw_Mid_Status_Area(true); //rock_20230529
+-    HMI_flag.language = English;
++    HMI_flag.language = Russian;   // default to Russian
+     select_language.reset();
+     index_language = MROWS + 1;
+     Draw_Poweron_Select_language();
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -1,4 +1,7 @@
+ #include "AutoOffset.h"
++#include "settings.h"                       // settings.save()
++#include "../feature/bedlevel/bedlevel.h"   // z_values, set_bed_leveling_enabled, refresh_bed_level
++#include "../feature/bedlevel/abl/abl.h"     // bilinear_start, bilinear_grid_spacing
+ 
+ 
+ 
+@@ -219,6 +222,100 @@
+     return (mm0 + mm1) / 2;
+ }
+ 
++// ===================================================================================
++//  sgProbeZ() — robust strain-gauge Z probe (CR Touch removed).
++//  Proven algorithm (validated over USB): descend in small steps, PAUSE, read HX711
++//  while stationary (no motor-noise), detect |baseline - now| > threshold. Works
++//  regardless of load-cell polarity (uses abs). Direct stepping so it works even
++//  when Z is not yet homed. Leaves the nozzle AT the contact point and updates
++//  current_position.z. Returns the contact Z (current coords); on no-contact within
++//  maxDropMm it stops at the floor and returns that Z.
++// ===================================================================================
++static long sg_median(HX711 &hx, int n) {
++  long v[15]; if (n > 15) n = 15;
++  FOR_LOOP_TIMES(i, 0, n, v[i] = hx.getVal(0));
++  FOR_LOOP_TIMES(i, 0, n, FOR_LOOP_TIMES(j, i + 1, n, { if (v[j] < v[i]) { long t = v[i]; v[i] = v[j]; v[j] = t; } }));
++  return v[n / 2];
++}
++
++float sgProbeZ(float maxDropMm, bool* outHit) {
++  HX711 hx; hx.init(HX711_SCK_PIN, HX711_SDO_PIN);
++  FOR_LOOP_TIMES(i, 0, 12, hx.getVal(0));          // discard warm-up transients
++  // baseline (median of 9) + noise band (max deviation among those samples)
++  long bs[9]; FOR_LOOP_TIMES(i, 0, 9, bs[i] = hx.getVal(0));
++  FOR_LOOP_TIMES(i, 0, 9, FOR_LOOP_TIMES(j, i + 1, 9, { if (bs[j] < bs[i]) { long t = bs[i]; bs[i] = bs[j]; bs[j] = t; } }));
++  const long base = bs[4];
++  long noise = 0; FOR_LOOP_TIMES(i, 0, 9, { const long d = labs(bs[i] - base); if (d > noise) noise = d; });
++  const long TH = 5000;                            // trigger threshold (unchanged, proven)
++  long onsetTH = noise * 4;                        // "force started rising" threshold (Klipper-style onset)
++  if (onsetTH < 1200) onsetTH = 1200;
++  if (onsetTH > TH / 2) onsetTH = TH / 2;
++  const float step = 0.3f;
++  float st[] = STEPS_PRE_UNIT;
++  int runStep = (int)(step * st[2]); if (runStep < 1) runStep = 1;
++  const int delayUs = 260;                         // ~1.9k steps/s — proven to move Z reliably without stall
++  AXIS_Z_ENABLE();
++  int dir = AXIS_Z_DIR_GET();
++  AXIS_Z_DIR_SET(Z_DIR_DIV);                       // downward
++  const float z0 = current_position[2];
++  // ring buffer of recent (z, dev) samples for onset back-tracking
++  #define SGP_RB 32
++  static float zb[SGP_RB]; static long db[SGP_RB];
++  int bi = 0, filled = 0;
++  float traveled = 0; bool hit = false; long maxdev = 0;
++  while (traveled < maxDropMm) {
++    FOR_LOOP_TIMES(i, 0, runStep, AXIS_Z_STEP_PLUS(delayUs));
++    traveled += step;
++    MARLIN_CORE_IDLE();
++    long v = sg_median(hx, 3);                      // stationary read (median of 3)
++    long dev = labs(base - v);
++    zb[bi] = z0 - traveled; db[bi] = dev;
++    bi = (bi + 1) % SGP_RB; if (filled < SGP_RB) filled++;
++    if (dev > maxdev) maxdev = dev;
++    if (dev > TH) { hit = true; break; }            // contact confirmed (either polarity)
++  }
++  AXIS_Z_DIR_SET(dir);
++  current_position[2] = z0 - traveled;             // physical (pressed-in) position
++  sync_plan_position();
++  // Onset back-track: walk back from trigger to where force FIRST rose above onsetTH.
++  // That z is the true surface (press-in bias removed, computed per-tap from data).
++  float surface = current_position[2];
++  if (hit && filled > 1) {
++    int idx = (bi - 1 + SGP_RB) % SGP_RB;          // trigger sample
++    float zAbove = zb[idx];
++    for (int k = 1; k < filled; k++) {
++      const int p = (bi - 1 - k + SGP_RB) % SGP_RB;
++      if (db[p] < onsetTH) { surface = (zb[p] + zAbove) * 0.5f; break; }  // midpoint: last-quiet .. first-rising
++      zAbove = zb[p];
++    }
++  }
++  if (outHit) *outHit = hit;
++  PRINTF("\n***SGPROBE hit=%d base=%d noise=%d maxdev=%d pressed=%s surface=%s down=%s***\n",
++         (int)hit, (int)base, (int)noise, (int)maxdev, getStr(current_position[2]), getStr(surface), getStr(traveled));
++  return surface;                                   // callers get the TRUE surface z
++}
++
++// --- Golden mesh: the user's last CR-Touch bed map (4x4). Immutable, always recoverable via `G212 G`. ---
++static const float golden_mesh[4][4] = {   // [row = Y (front->back)][col = X (left->right)]
++  {  0.15f,  0.05f, -0.15f, -0.82f },
++  {  0.36f,  0.22f, -0.04f, -0.75f },
++  {  0.39f,  0.21f, -0.07f, -0.83f },
++  {  0.33f,  0.05f, -0.26f, -1.11f },
++};
++void loadGoldenMesh() {
++  FOR_LOOP_TIMES(x, 0, GRID_MAX_POINTS_X,
++    FOR_LOOP_TIMES(y, 0, GRID_MAX_POINTS_Y, { z_values[x][y] = golden_mesh[y][x]; }));
++  // grid geometry — without it Marlin reports "Invalid mesh" and disables leveling
++  bilinear_start.x = probe.min_x();
++  bilinear_start.y = probe.min_y();
++  bilinear_grid_spacing.x = (probe.max_x() - probe.min_x()) / (GRID_MAX_POINTS_X - 1);
++  bilinear_grid_spacing.y = (probe.max_y() - probe.min_y()) / (GRID_MAX_POINTS_Y - 1);
++  refresh_bed_level();
++  set_bed_leveling_enabled(true);
++  settings.save();
++  SERIAL_ECHOLNPGM("Golden CR-Touch mesh loaded + saved; leveling ON");
++}
++
+ /*
+ * Function Name: 	shakeZAxis(int times)
+ * Purpose: 			  振动Z轴以消除间隙应力
+@@ -438,9 +535,18 @@
+   Popup_Window_Height(Nozz_Clear);  //刷新对高页面显示_擦喷嘴中
+   In_out_feedtock_level(LEVEL_DISTANCE,FEEDING_DEF_SPEED,false); //回抽50mm
+   DO_BLOCKING_MOVE_TO_XY(startPos.x, startPos.y, 50);
+-  float start_mm = ProbeAcq::probeTimes(3, startPos, 0.03, -10, 0.2, MIN_HOLD, MAX_HOLD/2);
++  // measure wipe heights with OUR strain-gauge probe (old probeTimes has wrong trigger polarity for this unit -> returned garbage 0.00)
++  bool wipeHitA = false, wipeHitB = false;
++  DO_BLOCKING_MOVE_TO_Z(3, 5);
++  float start_mm = sgProbeZ(8.0f, &wipeHitA);
++  DO_BLOCKING_MOVE_TO_Z(start_mm + 3, 5);
++  DO_BLOCKING_MOVE_TO_XY(endPos.x, endPos.y, 50);
++  float end_mm = sgProbeZ(8.0f, &wipeHitB);
++  DO_BLOCKING_MOVE_TO_Z(end_mm + 3, 5);
++  DO_BLOCKING_MOVE_TO_XY(startPos.x, startPos.y, 50);
++  if (!wipeHitA) start_mm = 0.2f;   // no contact -> assume bed at 0, stay a hair above
++  if (!wipeHitB) end_mm = 0.2f;
+   PRINT_LOG("clear_nozzle_start_z:",start_mm);
+-  float end_mm=    ProbeAcq::probeTimes(3, endPos, 0.03, -10, 0.2, MIN_HOLD, MAX_HOLD/2);
+   PRINT_LOG("clear_nozzle_end_z:",end_mm);
+   startPos.z=start_mm;endPos.z=end_mm;
+   // PRINT_LOG("clear_nozzle_start_z:",start_mm,"clear_nozzle_start_z:",end_mm);
+@@ -448,11 +554,11 @@
+   // SET_HOTEND_TEMP(maxTemp, 0);
+   // WAIT_HOTEND_TEMP(60 * 5 * 1000, 5);//等待温度达到设定值
+   // RUN_AND_WAIT_GCODE_STR("G1 F500 X%s Y%s z%s", true, getStr(startPos.x), getStr(startPos.y),getStr(startPos.z));
+-  // DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y, endPos.z-0.1, 5); //往前移动3mm，防止上次有耗材。再次粘连
+-  DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y-3, endPos.z-0.1, 5);
++  // DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y, endPos.z+0.05, 5); //往前移动3mm，防止上次有耗材。再次粘连
++  DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y-3, endPos.z+0.05, 5);
+   endPos.x-=10;endPos.y-=10;
+ 
+-  DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y, endPos.z-0.1, 5);//往回45°拉一点，撤掉余料
++  DO_BLOCKING_MOVE_TO_XYZ(endPos.x, endPos.y, endPos.z+0.05, 5);//往回45°拉一点，撤掉余料
+   RUN_AND_WAIT_GCODE_CMD("G28 Z", true);
+   /*
+   int unfitAvgVal = pa.readBase().y; 
+@@ -780,6 +886,24 @@
+   int count = 1;
+   if(GET_PARSER_SEEN('C')) count = GET_PARSER_INT_VAL();
+ 
++  if(GET_PARSER_SEEN('G'))   // load the golden (last CR-Touch) bed mesh + save + enable leveling
++  {
++    loadGoldenMesh();
++    return;
++  }
++
++  if(GET_PARSER_SEEN('S'))   // ULTRA-FAST toggle: S1 = ludicrous (fly on any gcode), S0 = normal
++  {
++    if(GET_PARSER_INT_VAL() > 0) {
++      queue.inject_P(PSTR("M203 X600 Y600 Z40 E120\nM201 X20000 Y20000\nM204 P8000 T8000\nM220 S500"));
++      SERIAL_ECHOLNPGM("LUDICROUS SPEED: 600mm/s caps + 5x feed. Hold on.");
++    } else {
++      queue.inject_P(PSTR("M203 X250 Y250 Z10 E60\nM201 X2500 Y2500\nM204 P1000 T1000\nM220 S100"));
++      SERIAL_ECHOLNPGM("Normal speed restored.");
++    }
++    return;
++  }
++
+   if(GET_PARSER_SEEN('H'))
+   {
+     HX711 hx711;
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -244,6 +244,8 @@
+ bool clearByBed(xyz_float_t rdyPos_mm, float norm, float minTemp, float maxTemp);
+ bool probeByPress(xyz_float_t rdyPos_mm, float* outZ);
+ bool probeByTouch(xyz_float_t rdyPos_mm, float* outZ);
++float sgProbeZ(float maxDropMm, bool* outHit = nullptr);   // robust strain-gauge Z probe (paused reads, |drop|>TH); leaves nozzle at contact; *outHit=contact detected
++void loadGoldenMesh();             // load hardcoded last CR-Touch mesh into z_values + save
+ bool getZOffset(bool nozzleClr, bool runProByPress, bool runProByTouch, float* outOffset);
+ #endif
+ #endif
+\ No newline at end of file
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -40,6 +40,7 @@
+ 
+ #include "../MarlinCore.h" // for stop(), disable_e_steppers(), wait_for_user_response()
+ #include "settings.h"
++#include "AutoOffset.h"   // strain-gauge probe: ProbeAcq::probeTimes(), MIN_HOLD/MAX_HOLD
+ 
+ #if HAS_LEVELING
+   #include "../feature/bedlevel/bedlevel.h"
+@@ -958,6 +959,32 @@
+ float Probe::run_z_probe(const bool sanity_check/*=true*/) {
+   DEBUG_SECTION(log_probe, "Probe::run_z_probe", DEBUGGING(LEVELING));
+ 
++  // === Strain-gauge probe (CR Touch removed): tap at current XY via HX711 load cell, return contact Z ===
++  {
++    // Only VALID taps (hit=1) count — a miss (hit=0) used to pollute the median with its floor-Z.
++    // Fast-approach to ~3.5mm above bed first (Z is homed, bed ≈ 0) — kills the guaranteed-miss first tap.
++    if (current_position.z > 3.5f) do_blocking_move_to_z(3.5f, 8.0f);
++    float valid[3]; int nv = 0;
++    for (int attempt = 0; attempt < 5 && nv < 3; attempt++) {
++      bool hit = false;
++      const float zs = sgProbeZ(6.0f, &hit);               // returns TRUE surface (onset-corrected)
++      if (hit) valid[nv++] = zs;
++      do_blocking_move_to_z(current_position.z + 2.0f, 6.0f); // small lift between taps
++    }
++    float r = NAN;                                          // no contact at all -> G29 aborts safely
++    if (nv >= 3) {
++      if (valid[0] > valid[1]) { const float t = valid[0]; valid[0] = valid[1]; valid[1] = t; }
++      if (valid[1] > valid[2]) { const float t = valid[1]; valid[1] = valid[2]; valid[2] = t; }
++      if (valid[0] > valid[1]) { const float t = valid[0]; valid[0] = valid[1]; valid[1] = t; }
++      r = valid[1];
++    }
++    else if (nv == 2) r = (valid[0] + valid[1]) * 0.5f;
++    else if (nv == 1) r = valid[0];
++    PRINTF("\n***SG MESH PT z=%s validTaps=%d***\n", getStr(r), nv);
++    do_blocking_move_to_z(current_position.z + 3.0f, 6.0f); // lift before travel to next point
++    return r;
++  }
++
+   auto try_to_probe = [&](PGM_P const plbl, const_float_t z_probe_low_point, const feedRate_t fr_mm_s, const bool scheck, const float clearance) -> bool {
+     // Tare the probe, if supported
+     if (TERN0(PROBE_TARE, tare())) return true;
+diff -ruN --label 'a/$f' --label 'b/$f' a/$f b/$f
+--- a/$f
++++ b/$f
+@@ -2496,9 +2496,9 @@
+       EEPROM_READ(sleep);
+       TURN_OFF_TIME = (sleep > 60) ? 5 : sleep;              
+       EEPROM_READ(dimmBright);
+-      DIMM_SCREEN_BRIGHTNESS = (dimmBright > 175) ? 175  : dimmBright;         
+-      EEPROM_READ(bright);             
+-      MAX_SCREEN_BRIGHTNESS = ( bright > 230) ? 230 : bright;
++      DIMM_SCREEN_BRIGHTNESS = (dimmBright < 164 || dimmBright > 175) ? 175 : dimmBright;   // clamp low too: corrupt EEPROM can't kill the screen
++      EEPROM_READ(bright);
++      MAX_SCREEN_BRIGHTNESS = (bright < 164 || bright > 230) ? 230 : bright;                // clamp low too -> default 230 if garbage
+       EEPROM_READ(zheight);
+       CZ_AFTER_HOMING = (zheight >= 10) ? zheight : 10; //Set default value
+     }
