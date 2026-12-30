@@ -1,5 +1,7 @@
 # Ender 3 V3 SE — printing without CR Touch, using the bed strain gauge
 
+> К сожалению, этого описания пока нет на русском. Его можно перевести самостоятельно, например встроенным переводчиком браузера.
+
 Custom Marlin firmware for the **Creality Ender 3 V3 SE** that lets the printer **home Z and probe the bed with the built-in load cell (strain gauge)** instead of the CR Touch probe.
 
 **Why:** the CR Touch on my printer burned out. Stock firmware refuses to print without it. But the V3 SE has a *second* sensor — a strain gauge (HX711 load cell) under the bed, used by stock firmware only for one-point Z-offset. This firmware repurposes it as a full Z probe, so the printer works with the CR Touch **physically removed**.
